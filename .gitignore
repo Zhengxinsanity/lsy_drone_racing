@@ -25,4 +25,9 @@ ros_ws/src/motion_capture_tracking
 ros_ws/build
 ros_ws/install
 ros_ws/log
-acados/
+acados/.DS_Store
+
+# macOS system files
+.DS_Store
+# Local acados repository
+/acados/
