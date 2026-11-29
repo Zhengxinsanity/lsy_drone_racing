@@ -64,7 +64,7 @@ class MPCCConfig:
     
     # Speed incentive
     mu_speed: float = 6.0                   # Progress reward
-    w_speed_gate: float = 18.0              # Speed penalty at gates
+    w_speed_obstacle: float = 18.0         # Speed penalty near obstacles
     
     # Safety bounds
     pos_bounds: tuple = (
@@ -364,7 +364,8 @@ class MPCCController(Controller):
         self.pd_list = MX.sym("pd_list", 3 * n_samples)
         self.tp_list = MX.sym("tp_list", 3 * n_samples)
         self.qc_dyn = MX.sym("qc_dyn", n_samples)
-        params = vertcat(self.pd_list, self.tp_list, self.qc_dyn)
+        self.qc_obs = MX.sym("qc_obs", n_samples)
+        params = vertcat(self.pd_list, self.tp_list, self.qc_dyn, self.qc_obs)
         
         # Build model
         model = AcadosModel()
@@ -402,8 +403,9 @@ class MPCCController(Controller):
         pd_vals = self.arc_trajectory(theta_eval)
         tp_vals = self.arc_trajectory.derivative(1)(theta_eval)
         
-        # Dynamic cost weights (higher near gates and obstacles)
+        # Tracking weights rise near both gates and obstacles; speed only slows near obstacles.
         qc_dyn = np.zeros_like(theta_samples)
+        qc_obs_values = np.zeros_like(theta_samples)
         
         # Gate proximity
         for gate_center in self._cached_gate_centers:
@@ -416,8 +418,14 @@ class MPCCController(Controller):
             d_obs_xy = np.linalg.norm(pd_vals[:, :2] - obst_center[:2], axis=-1)
             qc_obs = 0.2 * np.exp(-4.0 * d_obs_xy**2)
             qc_dyn = np.maximum(qc_dyn, qc_obs)
+            qc_obs_values = np.maximum(qc_obs_values, qc_obs)
         
-        return np.concatenate([pd_vals.reshape(-1), tp_vals.reshape(-1), qc_dyn])
+        return np.concatenate([
+            pd_vals.reshape(-1),
+            tp_vals.reshape(-1),
+            qc_dyn,
+            qc_obs_values,
+        ])
     
     def _build_cost_expression(self):
         """Build MPCC stage cost expression."""
@@ -433,6 +441,9 @@ class MPCCController(Controller):
         pd_theta = self._piecewise_linear_interp(self.theta, theta_grid, self.pd_list)
         tp_theta = self._piecewise_linear_interp(self.theta, theta_grid, self.tp_list)
         qc_theta = self._piecewise_linear_interp(self.theta, theta_grid, self.qc_dyn, dim=1)
+        qc_obs_theta = self._piecewise_linear_interp(
+            self.theta, theta_grid, self.qc_obs, dim=1
+        )
         
         # Compute tracking errors
         tp_unit = tp_theta / (norm_2(tp_theta) + 1e-6)
@@ -452,8 +463,11 @@ class MPCCController(Controller):
         R_df = DM(np.diag([cfg.r_thrust, cfg.r_roll, cfg.r_pitch, cfg.r_yaw]))
         smooth_cost = control.T @ R_df @ control
         
-        # Speed incentive (maximize progress, but slow near gates)
-        speed_cost = -cfg.mu_speed * self.v_theta_cmd + cfg.w_speed_gate * qc_theta * (self.v_theta_cmd**2)
+        # Do not penalize progress speed at gates; retain obstacle-aware slowing.
+        speed_cost = (
+            -cfg.mu_speed * self.v_theta_cmd
+            + cfg.w_speed_obstacle * qc_obs_theta * (self.v_theta_cmd**2)
+        )
         
         return track_cost + smooth_cost + speed_cost
     

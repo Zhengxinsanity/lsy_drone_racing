@@ -123,6 +123,7 @@ fi
 if [ -f ${ACADOS_DIR}/lib/libacados.${LIB_EXT} ]; then
   export ACADOS_SOURCE_DIR="$ACADOS_DIR"
   export ACADOS_INSTALL_DIR="$ACADOS_DIR"
+  export PYTHONPATH="${ACADOS_DIR}/interfaces/acados_template${PYTHONPATH:+:$PYTHONPATH}"
   if [ "${LIB_EXT}" = "so" ]; then
     export LD_LIBRARY_PATH="$ACADOS_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   fi

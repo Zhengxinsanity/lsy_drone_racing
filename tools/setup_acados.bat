@@ -83,13 +83,18 @@ if errorlevel 1 goto :failed
 set "ACADOS_SOURCE_DIR=%ACADOS_ROOT%"
 set "ACADOS_INSTALL_DIR=%ACADOS_ROOT%"
 set "TERA_PATH=%ACADOS_RENDERER%"
+if defined PYTHONPATH (
+    set "PYTHONPATH=%ACADOS_INTERFACE%;%PYTHONPATH%"
+) else (
+    set "PYTHONPATH=%ACADOS_INTERFACE%"
+)
 set "PATH=%ACADOS_ROOT%\bin;%PATH%"
 "%ACADOS_PYTHON%" -c "import ctypes, os; import acados_template; ctypes.WinDLL(os.path.join(os.environ['ACADOS_SOURCE_DIR'], 'bin', 'acados.dll'), winmode=0); print('[Setup Acados] Python interface and DLL loading OK.')"
 if errorlevel 1 goto :failed
 echo [Setup Acados] Ready. Windows MPC controllers must use the CMake builder.
 
 rem Export only activation variables to the calling shell; discard setup variables.
-endlocal & set "ACADOS_SOURCE_DIR=%ACADOS_SOURCE_DIR%" & set "ACADOS_INSTALL_DIR=%ACADOS_INSTALL_DIR%" & set "TERA_PATH=%TERA_PATH%" & set "PATH=%PATH%"
+endlocal & set "ACADOS_SOURCE_DIR=%ACADOS_SOURCE_DIR%" & set "ACADOS_INSTALL_DIR=%ACADOS_INSTALL_DIR%" & set "TERA_PATH=%TERA_PATH%" & set "PYTHONPATH=%PYTHONPATH%" & set "PATH=%PATH%"
 exit /b 0
 
 :not_in_pixi
