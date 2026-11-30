@@ -80,13 +80,34 @@ def test_render_callback_draws_path_and_current_setpoint(
     assert point_size == 0.02
 
 
-def test_speed_cost_does_not_slow_at_gates_but_still_slows_near_obstacles():
+def test_stall_replan_requires_sustained_loss_of_flight_and_path_progress():
     controller = MPCCController.__new__(MPCCController)
-    controller.mpcc_cfg = MPCCConfig()
+    controller.mpcc_cfg = MPCCConfig(stall_replan_time=0.5)
+    controller._ctrl_freq = 10
+    controller._stalled_ticks = 0
+    controller._u_warm = [np.zeros(5)]
+
+    for _ in range(4):
+        assert not controller._path_is_stalled(np.zeros(3))
+    assert not controller._path_is_stalled(np.array([0.4, 0.0, 0.0]))
+    controller._u_warm[0][4] = 1.0
+    assert not controller._path_is_stalled(np.zeros(3))
+    controller._u_warm[0][4] = 0.0
+    for _ in range(4):
+        assert not controller._path_is_stalled(np.zeros(3))
+    assert controller._path_is_stalled(np.zeros(3))
+
+
+def test_speed_cost_distinguishes_progress_reward_and_physical_speed_limit():
+    controller = MPCCController.__new__(MPCCController)
+    controller.mpcc_cfg = MPCCConfig(q_sync=0.0, q_slip=0.0)
     controller.model_traj_length = 0.1
     controller.model_arc_step = 0.05
     controller.px, controller.py, controller.pz = (
         MX.sym(name) for name in ("px", "py", "pz")
+    )
+    controller.vx, controller.vy, controller.vz = (
+        MX.sym(name) for name in ("vx", "vy", "vz")
     )
     controller.roll, controller.pitch, controller.yaw = (
         MX.sym(name) for name in ("roll", "pitch", "yaw")
@@ -100,6 +121,7 @@ def test_speed_cost_does_not_slow_at_gates_but_still_slows_near_obstacles():
     controller.tp_list = MX.sym("tp_list", 6)
     controller.qc_dyn = MX.sym("qc_dyn", 2)
     controller.qc_obs = MX.sym("qc_obs", 2)
+    controller.v_ref_list = MX.sym("v_ref_list", 2)
 
     cost = controller._build_cost_expression()
     speed_gradient = Function(
@@ -108,6 +130,9 @@ def test_speed_cost_does_not_slow_at_gates_but_still_slows_near_obstacles():
             controller.px,
             controller.py,
             controller.pz,
+            controller.vx,
+            controller.vy,
+            controller.vz,
             controller.roll,
             controller.pitch,
             controller.yaw,
@@ -121,10 +146,14 @@ def test_speed_cost_does_not_slow_at_gates_but_still_slows_near_obstacles():
             controller.tp_list,
             controller.qc_dyn,
             controller.qc_obs,
+            controller.v_ref_list,
         ],
-        [gradient(cost, controller.v_theta_cmd)],
+        [gradient(cost, controller.v_theta_cmd), gradient(cost, controller.vx)],
     )
     arguments = [
+        0.0,
+        0.0,
+        0.0,
         0.0,
         0.0,
         0.0,
@@ -141,11 +170,36 @@ def test_speed_cost_does_not_slow_at_gates_but_still_slows_near_obstacles():
         np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
         np.array([0.4, 0.4]),
         np.zeros(2),
+        np.full(2, controller.mpcc_cfg.max_progress_speed),
     ]
 
-    gate_only_slope = float(speed_gradient(*arguments))
-    arguments[-1] = np.full(2, 0.2)
-    obstacle_slope = float(speed_gradient(*arguments))
+    gate_only_slope, physical_slope = map(float, speed_gradient(*arguments))
+    arguments[-2] = np.full(2, 0.2)
+    obstacle_slope, _ = map(float, speed_gradient(*arguments))
 
     assert gate_only_slope == pytest.approx(-controller.mpcc_cfg.mu_speed)
     assert obstacle_slope > gate_only_slope
+    assert physical_slope == pytest.approx(0.0)
+
+    # The predicted speed exceeds the reference by 0.5 m/s near a gate.
+    arguments[3] = 3.5
+    arguments[-2] = np.zeros(2)
+    arguments[-1] = np.full(2, 3.0)
+    _, gate_braking_slope = map(float, speed_gradient(*arguments))
+    assert gate_braking_slope == pytest.approx(0.4 * controller.mpcc_cfg.q_tangent_speed_cap)
+
+    arguments[-3] = np.zeros(2)
+    _, clear_braking_slope = map(float, speed_gradient(*arguments))
+    assert clear_braking_slope == pytest.approx(0.0)
+
+    # Speed protection also acts on lateral motion away from gates and obstacles.
+    arguments[3] = 3.0
+    arguments[4] = 2.4
+    actual_speed = np.hypot(arguments[3], arguments[4])
+    guard_speed = controller.mpcc_cfg.vel_bounds[1] - controller.mpcc_cfg.speed_guard_margin
+    expected_slope = (
+        2 * controller.mpcc_cfg.q_speed_guard * (actual_speed - guard_speed)
+        * arguments[3] / actual_speed
+    )
+    _, overspeed_slope = map(float, speed_gradient(*arguments))
+    assert overspeed_slope == pytest.approx(expected_slope)

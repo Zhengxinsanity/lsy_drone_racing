@@ -15,13 +15,14 @@ from dataclasses import dataclass
 
 import numpy as np
 from acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
-from casadi import MX, cos, sin, vertcat, dot, DM, norm_2, floor, if_else
+from casadi import MX, cos, sin, vertcat, dot, DM, sqrt, fmax, floor, if_else
 from crazyflow.sim.visualize import draw_line, draw_points
 from scipy.interpolate import CubicSpline
 from scipy.spatial.transform import Rotation
 
 # Import path planning module
 from lsy_drone_racing.control.path_planning import PathPlanner, PathConfig
+from lsy_drone_racing.control.time_optimal_planning import TimeOptimalPlanner
 
 # Import drone racing framework
 from crazyflow.dynamics import Dynamics, load_params
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 class MPCCConfig:
     """Configuration for MPCC controller."""
     # MPC Horizon
-    N_horizon: int = 40                    # Number of horizon steps
+    N_horizon: int = 35                    # 0.02 s per node at the Level 3 control rate
     T_horizon: float = 0.7                 # Horizon time (seconds)
     
     # Arc-length model
@@ -53,18 +54,33 @@ class MPCCConfig:
     q_lag: float = 80.0                    # Lag error weight
     q_lag_peak: float = 500.0              # Lag error weight at gates
     q_contour: float = 120.0               # Contour error weight
-    q_contour_peak: float = 700.0          # Contour error weight at gates
+    q_contour_peak: float = 1800.0         # Contour error weight near gates and obstacles
     q_attitude: float = 1.0                # Attitude regularization
     
     # Control smoothness
-    r_thrust: float = 0.2                  # Thrust rate penalty
-    r_roll: float = 0.3                    # Roll rate penalty
-    r_pitch: float = 0.3                   # Pitch rate penalty
+    r_thrust: float = 0.14                  # Thrust rate penalty
+    r_roll: float = 0.17                    # Roll rate penalty
+    r_pitch: float = 0.17                   # Pitch rate penalty
     r_yaw: float = 0.50                    # Yaw rate penalty
     
     # Speed incentive
-    mu_speed: float = 6.0                   # Progress reward
-    w_speed_obstacle: float = 18.0         # Speed penalty near obstacles
+    mu_speed: float = 30.0
+    w_speed_obstacle: float = 6.0
+    q_sync: float = 6.0
+    q_slip: float = 3.0
+    q_speed_cap: float = 20.0
+    q_tangent_speed_cap: float = 52.0
+    q_speed_guard: float = 800.0
+    speed_guard_margin: float = 0.30
+    speed_error_gain: float = 35.0         # Brake if the prediction is off the racing line
+    max_progress_speed: float = 4.25
+    max_gate_speed: float = 1.9
+    max_observed_gate_speed: float = 2.65
+    max_finish_gate_speed: float = 2.8
+    min_clearance_speed: float = 1.65
+    lateral_accel: float = 9.8
+    forward_accel: float = 5.2
+    braking_accel: float = 5.1
     
     # Safety bounds
     pos_bounds: tuple = (
@@ -76,6 +92,9 @@ class MPCCConfig:
     
     # Path planning
     planned_duration: float = 30.0          # Nominal trajectory duration
+    terminal_extension: float = 0.25
+    replan_delay_ticks: int = 2
+    stall_replan_time: float = 0.7
     
     # Logging settings
     log_interval: int = 100                 # Print debug info every N ticks
@@ -130,11 +149,25 @@ class MPCCController(Controller):
         
         # Initialize path planner
         self.path_planner = PathPlanner(self.path_cfg)
+        controller_options = config.get("controller", {})
+        planning_mode = controller_options.get("planning_mode", "legacy")
+        if planning_mode not in {"legacy", "time_optimal"}:
+            raise ValueError(f"Unknown MPCC planning mode: {planning_mode!r}")
+        self._time_planner = (
+            TimeOptimalPlanner(
+                self.path_planner, float(controller_options.get("obstacle_uncertainty_margin", 0.05))
+            )
+            if planning_mode == "time_optimal" else None
+        )
+        self._using_optimized_path = False
+        self._planned_passes = 0
         
         # Environment change detection
         self._last_gate_positions = None
         self._last_gate_quaternions = None
         self._last_obstacle_positions = None
+        self._replan_due = None
+        self._stalled_ticks = 0
         
         # Gate detection tracking
         num_gates = len(obs['gates_pos'])
@@ -142,7 +175,7 @@ class MPCCController(Controller):
         self._gate_real_positions = np.full((num_gates, 3), np.nan)
         
         # Plan initial trajectory
-        self._plan_trajectory(obs)
+        self._plan_trajectory(obs, preflight=True)
         
         # MPC parameters
         self.N = self.mpcc_cfg.N_horizon
@@ -170,7 +203,7 @@ class MPCCController(Controller):
     # Trajectory Planning
     # =========================================================================
     
-    def _plan_trajectory(self, obs: dict[str, NDArray[np.floating]]):
+    def _plan_trajectory(self, obs: dict[str, NDArray[np.floating]], *, preflight: bool = False):
         """Plan or replan the trajectory."""
         print(f"[MPCC] Planning trajectory at T={self._step_count / self._ctrl_freq:.2f}s")
     
@@ -179,19 +212,49 @@ class MPCCController(Controller):
         n_gates_passed = int(np.asarray(obs["n_gates_passed"]).item())
         remaining_gates = gate_sequence[n_gates_passed:]
         obs_planning["pos"] = obs["pos"].copy()
+        obs_planning["path_position_bounds"] = np.asarray(self.mpcc_cfg.pos_bounds)
+        obs_planning["gate_sequence_observed"] = np.asarray(obs["gates_visited"])[remaining_gates]
+        obs_planning["final_gate_observed"] = bool(
+            len(remaining_gates) and obs["gates_visited"][remaining_gates[-1]]
+        )
         obs_planning["gates_pos"] = obs["gates_pos"][remaining_gates]
         obs_planning["gates_quat"] = obs["gates_quat"][remaining_gates]
-        known_gate_mask = np.asarray(obs["gates_visited"], dtype=bool)
-        obs_planning["gate_frame_positions"] = obs["gates_pos"][known_gate_mask]
-        obs_planning["gate_frame_quaternions"] = obs["gates_quat"][known_gate_mask]
-        # Use path planner to generate trajectory
-        result = self.path_planner.plan_trajectory(
-            obs_planning,
-            trajectory_duration=self.mpcc_cfg.planned_duration,
-            sampling_freq=self._ctrl_freq,
-            for_mpcc=True,
-            mpcc_extension_length=self.mpcc_cfg.model_traj_length
-        )
+        directions = obs.get("gate_sequence_direction")
+        if directions is not None:
+            obs_planning["gate_sequence_direction"] = np.asarray(directions)[n_gates_passed:]
+        # Avoid all reported frames, including nominal poses before a gate is observed.
+        obs_planning["gate_frame_positions"] = obs["gates_pos"]
+        obs_planning["gate_frame_quaternions"] = obs["gates_quat"]
+        result = None
+        replaced = True
+        if self._time_planner is not None and self._using_optimized_path and not preflight:
+            result = self._repair_optimized_path(obs, obs_planning, n_gates_passed, remaining_gates)
+            if result is not None:
+                replaced = result is not self._trajectory_result
+                print("[MPCC] Updated local trajectory" if replaced else "[MPCC] Kept clear trajectory")
+            else:
+                print("[MPCC] Local correction did not pass checks; using legacy path")
+        if result is None:
+            result = self.path_planner.plan_trajectory(
+                obs_planning,
+                trajectory_duration=self.mpcc_cfg.planned_duration,
+                sampling_freq=self._ctrl_freq,
+                for_mpcc=True,
+                mpcc_extension_length=self.mpcc_cfg.terminal_extension,
+            )
+            self._using_optimized_path = False
+            if self._time_planner is not None and preflight:
+                faster = self._time_planner.preflight(
+                    obs_planning, result, self.mpcc_cfg.max_progress_speed
+                )
+                if faster is not None:
+                    print("[MPCC] Accepted preflight time-optimal trajectory")
+                    self._using_optimized_path = True
+                    result = faster
+                else:
+                    print("[MPCC] Preflight optimization did not pass checks; using legacy path")
+        if replaced:
+            self._planned_passes = n_gates_passed
         
         # Store full result
         self._trajectory_result = result
@@ -204,7 +267,33 @@ class MPCCController(Controller):
         
         # Cache for cost computation
         self._cached_gate_centers = obs["gates_pos"].copy()
+        self._cached_gate_quaternions = obs["gates_quat"].copy()
+        self._cached_gate_observed = np.asarray(obs["gates_visited"])[
+            gate_sequence[self._planned_passes:]
+        ].copy()
         self._cached_obstacles = obs["obstacles_pos"].copy()
+        return replaced
+
+    def _repair_optimized_path(self, obs, obs_planning, gates_passed, remaining_gates):
+        """Keep a valid reference unchanged or patch it using the reported geometry."""
+        planner = self._time_planner
+        same_gates = (
+            np.allclose(obs["gates_pos"], self._cached_gate_centers)
+            and np.allclose(obs["gates_quat"], self._cached_gate_quaternions)
+        )
+        if same_gates:
+            end = self.arc_trajectory.x[-1]
+            start = min(self.last_theta, end)
+            next_gate = self._trajectory_result.gate_thetas[gates_passed - self._planned_passes]
+            if start < next_gate:
+                arc = np.linspace(start, end, max(3, int(np.ceil((end - start) / 0.022)) + 1))
+                points = self.arc_trajectory(arc)
+                if planner.clear(np.vstack((obs["pos"], points)), obs_planning):
+                    return self._trajectory_result
+        return planner.local_repair(
+            obs_planning, self._trajectory_result, self.last_theta,
+            gates_passed - self._planned_passes, self._cached_gate_quaternions[remaining_gates],
+        )
     
     # =========================================================================
     # MPCC Solver Construction
@@ -239,7 +328,7 @@ class MPCCController(Controller):
         # Input constraints
         # [df_cmd, dr_cmd, dp_cmd, dy_cmd, v_theta_cmd]
         ocp.constraints.lbu = np.array([-10.0, -10.0, -10.0, -10.0, 0.0])
-        ocp.constraints.ubu = np.array([10.0, 10.0, 10.0, 10.0, 2.0])
+        ocp.constraints.ubu = np.array([10.0, 10.0, 10.0, 10.0, self.mpcc_cfg.max_progress_speed])
         ocp.constraints.idxbu = np.array([0, 1, 2, 3, 4])
         
         # Initial state (will be overwritten)
@@ -360,12 +449,13 @@ class MPCCController(Controller):
         )
         
         # Parameters for trajectory (positions, tangents, cost weights)
-        n_samples = int(self.model_traj_length / self.model_arc_step)
+        n_samples = len(np.arange(0.0, self.model_traj_length, self.model_arc_step))
         self.pd_list = MX.sym("pd_list", 3 * n_samples)
         self.tp_list = MX.sym("tp_list", 3 * n_samples)
         self.qc_dyn = MX.sym("qc_dyn", n_samples)
         self.qc_obs = MX.sym("qc_obs", n_samples)
-        params = vertcat(self.pd_list, self.tp_list, self.qc_dyn, self.qc_obs)
+        self.v_ref_list = MX.sym("v_ref_list", n_samples)
+        params = vertcat(self.pd_list, self.tp_list, self.qc_dyn, self.qc_obs, self.v_ref_list)
         
         # Build model
         model = AcadosModel()
@@ -402,8 +492,9 @@ class MPCCController(Controller):
         # Sample positions and tangents
         pd_vals = self.arc_trajectory(theta_eval)
         tp_vals = self.arc_trajectory.derivative(1)(theta_eval)
+        tp_vals[theta_samples > self.arc_trajectory.x[-1]] = 0.0
         
-        # Tracking weights rise near both gates and obstacles; speed only slows near obstacles.
+        # Share the proximity weight for tracking and physical speed control.
         qc_dyn = np.zeros_like(theta_samples)
         qc_obs_values = np.zeros_like(theta_samples)
         
@@ -420,11 +511,49 @@ class MPCCController(Controller):
             qc_dyn = np.maximum(qc_dyn, qc_obs)
             qc_obs_values = np.maximum(qc_obs_values, qc_obs)
         
+        cfg = self.mpcc_cfg
+        end = float(self.arc_trajectory.x[-1])
+        arc = np.r_[theta_samples[theta_samples < end], end]
+        limits = np.full(len(arc), cfg.max_progress_speed)
+        gate_thetas = self._trajectory_result.gate_thetas
+        for index, (gate_theta, observed) in enumerate(
+            zip(gate_thetas, self._cached_gate_observed)
+        ):
+            gate_speed = cfg.max_observed_gate_speed if observed else cfg.max_gate_speed
+            if (
+                observed
+                and index == len(gate_thetas) - 1
+                and end - self._trajectory_result.total_length > cfg.terminal_extension + 1e-6
+            ):
+                gate_speed = max(gate_speed, cfg.max_finish_gate_speed)
+            approach_zone = 0.48
+            if self._using_optimized_path and not observed and self._planned_passes + index > 0:
+                gate_speed = min(gate_speed, 1.75)
+                approach_zone = 0.55
+            gate_weight = np.exp(-((arc - gate_theta) / approach_zone) ** 2)
+            limits = np.minimum(
+                limits,
+                cfg.max_progress_speed - (cfg.max_progress_speed - gate_speed) * gate_weight,
+            )
+        points = self.arc_trajectory(arc)
+        for obstacle in self._cached_obstacles:
+            distance = np.linalg.norm(points[:, :2] - obstacle[:2], axis=1)
+            clearance_fraction = np.clip((distance - self.path_cfg.safety_distance) / 0.25, 0, 1)
+            limits = np.minimum(
+                limits,
+                cfg.min_clearance_speed
+                + (cfg.max_progress_speed - cfg.min_clearance_speed) * clearance_fraction,
+            )
+        limits[-1] = 0.0
+        speed_profile = self.path_planner.compute_speed_profile(
+            self.arc_trajectory, arc, limits, cfg.lateral_accel, cfg.forward_accel, cfg.braking_accel
+        )
         return np.concatenate([
             pd_vals.reshape(-1),
             tp_vals.reshape(-1),
             qc_dyn,
             qc_obs_values,
+            np.interp(theta_samples, arc, speed_profile),
         ])
     
     def _build_cost_expression(self):
@@ -444,18 +573,23 @@ class MPCCController(Controller):
         qc_obs_theta = self._piecewise_linear_interp(
             self.theta, theta_grid, self.qc_obs, dim=1
         )
+        v_ref = self._piecewise_linear_interp(self.theta, theta_grid, self.v_ref_list, dim=1)
         
         # Compute tracking errors
-        tp_unit = tp_theta / (norm_2(tp_theta) + 1e-6)
+        tp_unit = tp_theta / sqrt(dot(tp_theta, tp_theta) + 1e-12)
+        velocity = vertcat(self.vx, self.vy, self.vz)
+        v_tangent = dot(velocity, tp_unit)
+        v_lateral = velocity - v_tangent * tp_unit
         e_theta = position - pd_theta
         e_lag = dot(tp_unit, e_theta) * tp_unit  # Lag error (along path)
         e_contour = e_theta - e_lag              # Contour error (perpendicular)
+        contour_squared = dot(e_contour, e_contour)
         
         # Tracking cost (with dynamic weights near gates)
         Q_w = cfg.q_attitude * DM(np.eye(3))
         track_cost = (
             (cfg.q_lag + cfg.q_lag_peak * qc_theta) * dot(e_lag, e_lag)
-            + (cfg.q_contour + cfg.q_contour_peak * qc_theta) * dot(e_contour, e_contour)
+            + (cfg.q_contour + cfg.q_contour_peak * qc_theta) * contour_squared
             + attitude.T @ Q_w @ attitude
         )
         
@@ -463,13 +597,21 @@ class MPCCController(Controller):
         R_df = DM(np.diag([cfg.r_thrust, cfg.r_roll, cfg.r_pitch, cfg.r_yaw]))
         smooth_cost = control.T @ R_df @ control
         
-        # Do not penalize progress speed at gates; retain obstacle-aware slowing.
+        tracking_speed_cap = v_ref / (1 + cfg.speed_error_gain * qc_theta * contour_squared)
         speed_cost = (
             -cfg.mu_speed * self.v_theta_cmd
             + cfg.w_speed_obstacle * qc_obs_theta * (self.v_theta_cmd**2)
+            + cfg.q_sync * (v_tangent - self.v_theta_cmd) ** 2
+            + cfg.q_slip * dot(v_lateral, v_lateral)
+            + cfg.q_speed_cap * fmax(self.v_theta_cmd - tracking_speed_cap, 0.0) ** 2
+            + cfg.q_tangent_speed_cap * qc_theta * fmax(v_tangent - tracking_speed_cap, 0.0) ** 2
         )
         
-        return track_cost + smooth_cost + speed_cost
+        # Brake before disturbances or tracking lag can reach the hard speed cutoff.
+        speed_guard = cfg.vel_bounds[1] - cfg.speed_guard_margin
+        physical_speed = sqrt(dot(velocity, velocity) + 1e-12)
+        overspeed_cost = cfg.q_speed_guard * fmax(physical_speed - speed_guard, 0.0) ** 2
+        return track_cost + smooth_cost + speed_cost + overspeed_cost
     
     # =========================================================================
     # Environment Change Detection
@@ -509,6 +651,51 @@ class MPCCController(Controller):
         self._last_obstacle_positions = obstacle_positions.copy()
         
         return bool(geometry_changed)
+
+    def _replan_is_urgent(self, obs: dict, target_gate: int) -> bool:
+        """Apply corrections for the target gate and nearby obstacles immediately."""
+        if (
+            not np.allclose(obs["gates_pos"][target_gate], self._cached_gate_centers[target_gate])
+            or not np.allclose(
+                obs["gates_quat"][target_gate], self._cached_gate_quaternions[target_gate]
+            )
+        ):
+            return True
+        obstacles = obs["obstacles_pos"][:, :2]
+        changed = np.linalg.norm(obstacles - self._cached_obstacles[:, :2], axis=1) > 1e-5
+        travel_time = np.linspace(0.0, self.T, 6)
+        predicted = obs["pos"][:2] + travel_time[:, None] * obs["vel"][:2]
+        distance = np.linalg.norm(predicted[:, None] - obstacles[None, :], axis=-1)
+        return bool(np.any((distance < self.path_cfg.safety_distance + 0.15) & changed))
+
+    def _path_is_stalled(self, velocity: NDArray[np.floating]) -> bool:
+        """Detect sustained loss of both flight speed and path progress."""
+        stalled = (
+            hasattr(self, "_u_warm")
+            and np.linalg.norm(velocity) < 0.25
+            and self._u_warm[0][4] < 0.15
+        )
+        self._stalled_ticks = self._stalled_ticks + 1 if stalled else 0
+        return self._stalled_ticks >= max(1, int(np.ceil(
+            self.mpcc_cfg.stall_replan_time * self._ctrl_freq
+        )))
+
+    def _remap_warm_start(self, x_now: np.ndarray) -> None:
+        """Retain the physical state guess and recompute its arc-length coordinates."""
+        end = min(self.arc_trajectory.x[-1], self.mpcc_cfg.max_progress_speed * self.T)
+        arc = np.linspace(0.0, end, max(2, int(np.ceil(end / self.model_arc_step)) + 1))
+        points = self.arc_trajectory(arc)
+        self._x_warm[0] = x_now.copy()
+        theta = 0.0
+        for i in range(1, self.N + 1):
+            state = self._x_warm[i].copy()
+            nearest = arc[np.argmin(np.sum((points - state[:3]) ** 2, axis=1))]
+            state[14] = np.clip(nearest, theta, theta + self.dt * self.mpcc_cfg.max_progress_speed)
+            control = self._u_warm[i - 1].copy()
+            control[4] = (state[14] - theta) / self.dt
+            self._x_warm[i] = state
+            self._u_warm[i - 1] = control
+            theta = state[14]
     
     # =========================================================================
     # Safety Checks
@@ -563,15 +750,34 @@ class MPCCController(Controller):
             key: np.array(obs[key], copy=True) for key in snapshot_keys if key in obs
         }
         
-        # Check for environment changes
-        if self._detect_environment_change(obs):
-            print(f"[MPCC] Environment change detected, replanning...")
-            self._plan_trajectory(obs)
-            self.last_theta = 0.0
+        gates_passed = int(obs["n_gates_passed"])
+        gate_sequence = obs["gate_sequence"]
+        if gates_passed >= len(gate_sequence):
+            self.finished = True
+            return np.array([*self.last_rpy_cmd, self.last_f_cmd], dtype=np.float32)
 
-            self.__dict__.pop("_x_warm", None)
-            self.__dict__.pop("_u_warm", None)
-            # Update solver parameters
+        # Collect nonurgent updates over a few ticks so they share a single replan.
+        if self._detect_environment_change(obs) and self._replan_due is None:
+            self._replan_due = self._step_count + self.mpcc_cfg.replan_delay_ticks
+        replanned = self._replan_due is not None and (
+            self._step_count >= self._replan_due
+            or self._replan_is_urgent(obs, int(gate_sequence[gates_passed]))
+        )
+        stalled = self._path_is_stalled(obs["vel"])
+        if replanned or stalled:
+            if stalled:
+                print("[MPCC] Path progress stalled, replanning from measured position")
+                self._using_optimized_path = False
+                self.__dict__.pop("_x_warm", None)
+                self.__dict__.pop("_u_warm", None)
+            else:
+                print("[MPCC] Environment change detected, replanning...")
+            replanned = self._plan_trajectory(obs)
+            self._replan_due = None
+            self._stalled_ticks = 0
+            if replanned:
+                # A replacement spline starts at the measured position.
+                self.last_theta = 0.0
             param_vec = self._encode_trajectory_params()
             for k in range(self.N + 1):
                 self.solver.set(k, "p", param_vec)
@@ -597,6 +803,8 @@ class MPCCController(Controller):
         else:
             self._x_warm = self._x_warm[1:] + [self._x_warm[-1]]
             self._u_warm = self._u_warm[1:] + [self._u_warm[-1]]
+            if replanned:
+                self._remap_warm_start(x_now)
         
         # Set initial guess
         for i in range(self.N):
@@ -609,10 +817,6 @@ class MPCCController(Controller):
         self.solver.set(0, "ubx", x_now)
         
         # Check termination conditions
-        if self.last_theta >= float(self.arc_trajectory.x[-1]):
-            self.finished = True
-            print("[MPCC] Finished: reached end of path")
-        
         if not self._check_position_bounds(obs["pos"]):
             self.finished = True
             print(
@@ -643,7 +847,7 @@ class MPCCController(Controller):
         self.last_f_collective = float(x_next[9])
         self.last_f_cmd = float(x_next[10])
         self.last_rpy_cmd = np.array(x_next[11:14])
-        self.last_theta = float(x_next[14])
+        self.last_theta = min(float(x_next[14]), self.arc_trajectory.x[-1])
         
         # Build output command [roll, pitch, yaw, thrust]
         cmd = np.array([
@@ -674,6 +878,8 @@ class MPCCController(Controller):
         """Called after each step."""
         gates_passed = int(np.asarray(obs["n_gates_passed"]).item())
         total_gates = len(obs["gate_sequence"])
+        if gates_passed >= total_gates:
+            self.finished = True
         if (terminated or truncated) and not self.finished and gates_passed < total_gates:
             snapshot = self._last_obs_snapshot
             pos = snapshot.get("pos")
@@ -772,6 +978,8 @@ class MPCCController(Controller):
         print("[MPCC] Episode reset")
         self._step_count = 0
         self.finished = False
+        self._replan_due = None
+        self._stalled_ticks = 0
         self._last_obs_snapshot = {}
         
         # Clear cached states

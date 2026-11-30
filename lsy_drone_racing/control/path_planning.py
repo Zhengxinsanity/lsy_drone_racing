@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List, Tuple, Optional
 from dataclasses import dataclass, field
 from pathlib import Path
+from copy import deepcopy
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -24,8 +25,8 @@ if TYPE_CHECKING:
 class PathConfig:
     """Configuration for path planning."""
     # Waypoint generation
-    approach_distance: float = 0.6          # Distance before/after gate center
-    num_intermediate_points: int = 5        # Points around each gate
+    approach_distance: float = 0.42         # Distance before/after gate center
+    num_intermediate_points: int = 3        # Entry, center and exit
     
     # Detour settings
     angle_threshold: float = 120.0          # Angle threshold for backtracking detection (degrees)
@@ -34,7 +35,10 @@ class PathConfig:
     # Obstacle avoidance
     safety_distance: float = 0.3            # Minimum distance from obstacles (meters)
     obstacle_clearance_margin: float = 0.02  # Small buffer beyond the hard safety distance
-    gate_bar_clearance: float = 0.20         # Clearance around the gate side bars (meters)
+    unobserved_obstacle_margin: float = 0.04
+    smooth_obstacle_detours: bool = True     # Prefer gradual bypasses for cylindrical obstacles
+    gate_bar_clearance: float = 0.23         # Clearance around the gate side bars (meters)
+    gate_stand_clearance: float = 0.24       # Clearance around the post under the gate
     
     # Arc-length reparameterization
     arc_step: float = 0.05                  # Arc length sampling step
@@ -42,6 +46,7 @@ class PathConfig:
     
     # Trajectory extension
     extend_length: float = 0.1              # Extension length at trajectory end
+    finish_braking_extension: float = 0.45  # Extra runout only if the finish exit is clear
 
 
 @dataclass
@@ -181,13 +186,26 @@ class PathPlanner:
         n_points = num_points or self.config.num_intermediate_points
         num_gates = gate_positions.shape[0]
         
-        # Create waypoints before and after each gate
+        # Shorten approach and exit lines when neighboring gates are close.
+        entry = np.full(num_gates, approach_dist)
+        exit = entry.copy()
+        spacing = np.linalg.norm(np.diff(gate_positions, axis=0), axis=1)
+        neighbor_offset = np.clip(0.3 * spacing, 0.25 * approach_dist, approach_dist)
+        entry[1:] = neighbor_offset
+        exit[:-1] = neighbor_offset
+        if num_gates:
+            # A replan inside the approach segment must not send the drone back to its start.
+            distance_to_plane = np.dot(gate_positions[0] - initial_position, gate_normals[0])
+            if 0 < distance_to_plane < entry[0]:
+                entry[0] = 0.5 * distance_to_plane
+
+        # Keep the gate center on the reference with symmetric sampling in each half.
         waypoints_per_gate = []
         for i in range(n_points):
-            # Interpolate from -approach_distance to +approach_distance
             alpha = i / (n_points - 1) if n_points > 1 else 0.0
-            offset = -approach_dist + alpha * 2 * approach_dist
-            waypoints_per_gate.append(gate_positions + offset * gate_normals)
+            fraction = 2 * alpha - 1
+            offset = fraction * (entry if fraction < 0 else exit)
+            waypoints_per_gate.append(gate_positions + offset[:, None] * gate_normals)
         
         # Reshape to (num_gates * n_points, 3)
         stacked = np.stack(waypoints_per_gate, axis=1)
@@ -209,7 +227,11 @@ class PathPlanner:
         gate_z_axes: NDArray[np.floating],
         num_intermediate_points: Optional[int] = None,
         angle_threshold: Optional[float] = None,
-        detour_distance: Optional[float] = None
+        detour_distance: Optional[float] = None,
+        obstacle_positions: Optional[NDArray] = None,
+        obstacle_safety_distances: Optional[NDArray] = None,
+        obstacle_3d_mask: Optional[NDArray] = None,
+        position_bounds: Optional[NDArray] = None,
     ) -> NDArray[np.floating]:
         """
         Add detour waypoints for gates that require backtracking.
@@ -227,6 +249,11 @@ class PathPlanner:
             num_intermediate_points: Points per gate (for index calculation).
             angle_threshold: Angle threshold for backtracking detection (degrees).
             detour_distance: Distance from gate center for detour waypoint.
+            obstacle_positions: Reported obstacles and gate geometry used to
+                check alternative detours. Omit to use the geometric heuristic.
+            obstacle_safety_distances: Clearance required for each obstacle.
+            obstacle_3d_mask: Obstacles checked in 3D instead of the XY plane.
+            position_bounds: Lower and upper position bounds along each axis.
             
         Returns:
             Modified waypoints array with detour waypoints inserted.
@@ -241,6 +268,20 @@ class PathPlanner:
         
         self._debug_info['detour_analysis'] = []
         self._debug_info['gate_approach_detours'] = []
+
+        def choose_detour(preferred, gate_index, start, end):
+            if obstacle_positions is None:
+                return preferred
+            center = gate_positions[gate_index]
+            side = gate_y_axes[gate_index]
+            above = gate_z_axes[gate_index]
+            axes = np.array([
+                side, -side, above, (side + above) / np.sqrt(2), (-side + above) / np.sqrt(2)
+            ])
+            return self._select_detour(
+                start, end, preferred, center + detour_dist * axes, obstacle_positions,
+                obstacle_safety_distances, obstacle_3d_mask, position_bounds,
+            )
         
         for i in range(num_gates - 1):
             # Calculate indices accounting for previously inserted waypoints
@@ -272,6 +313,9 @@ class PathPlanner:
                         side = np.sign(start_y) or 1.0
                     detour_waypoint = (
                         next_gate_center + detour_dist * side * gate_y_axes[i + 1]
+                    )
+                    detour_waypoint = choose_detour(
+                        detour_waypoint, i + 1, [p1], [p2, next_gate_center]
                     )
                     waypoints_list.insert(first_idx_gate_i_plus_1, detour_waypoint)
                     inserted_count += 1
@@ -319,6 +363,30 @@ class PathPlanner:
                 
                 # Calculate and insert detour waypoint
                 detour_waypoint = gate_center + detour_dist * detour_direction
+                next_point = waypoints_list[last_idx_gate_i + 1]
+                detour_waypoint = choose_detour(
+                    detour_waypoint, i, [gate_center, p1], [next_point]
+                )
+                if i == num_gates - 2 and n_points == 3 and obstacle_positions is not None:
+                    # Bank toward the bypass while keeping a centered gate crossing.
+                    first = last_idx_gate_i - 2
+                    gate_triplet = np.asarray(waypoints_list[first:last_idx_gate_i + 1])
+                    axial_offsets = (gate_triplet - gate_center) @ normal_i
+                    toward_turn = (detour_waypoint - gate_center) / detour_dist
+                    candidates = []
+                    for tilt in (0.25, 0.45):
+                        for exit_fraction in (0.65, 1.0):
+                            offsets = axial_offsets.copy()
+                            offsets[-1] *= exit_fraction
+                            candidates.append(
+                                gate_center + offsets[:, None] * (normal_i + tilt * toward_turn)
+                            )
+                    selected = self._select_detour(
+                        waypoints_list[max(0, first - 2):first], [detour_waypoint, next_point],
+                        gate_triplet, np.asarray(candidates), obstacle_positions,
+                        obstacle_safety_distances, obstacle_3d_mask, position_bounds,
+                    )
+                    waypoints_list[first:last_idx_gate_i + 1] = list(selected)
                 insert_position = last_idx_gate_i + 1
                 waypoints_list.insert(insert_position, detour_waypoint)
                 inserted_count += 1
@@ -330,10 +398,224 @@ class PathPlanner:
                 })
         
         return np.array(waypoints_list)
+
+    def _select_detour(
+        self,
+        start: list[NDArray],
+        end: list[NDArray],
+        preferred: NDArray,
+        candidates: NDArray,
+        obstacles: NDArray,
+        clearances: Optional[NDArray],
+        use_3d: Optional[NDArray],
+        position_bounds: Optional[NDArray],
+        min_savings: float = 0.1,
+        refine_clear_corridor: bool = False,
+    ) -> NDArray:
+        """Choose a locally clear turn with a lower estimated traversal time."""
+        if clearances is None:
+            clearances = np.full(len(obstacles), self.config.safety_distance)
+        if use_3d is None:
+            use_3d = np.zeros(len(obstacles), dtype=bool)
+        required_clearance = clearances + self.config.obstacle_clearance_margin
+        obstacle_min = obstacles - required_clearance[:, None]
+        obstacle_max = obstacles + required_clearance[:, None]
+
+        def estimate(point):
+            spline = self.create_spline(1.0, np.vstack([*start, point, *end]))
+            ts = np.linspace(spline.x[0], spline.x[-1], 81)
+            points = spline(ts)
+            if position_bounds is not None and (
+                np.any(points < position_bounds[:, 0]) or np.any(points > position_bounds[:, 1])
+            ):
+                return np.inf
+            # Cull obstacles whose clearance boxes cannot touch the sampled turn.
+            overlaps = (obstacle_min <= points.max(axis=0)) & (
+                obstacle_max >= points.min(axis=0)
+            )
+            nearby = overlaps[:, 0] & overlaps[:, 1] & (overlaps[:, 2] | ~use_3d)
+            nearby_3d = use_3d[nearby]
+            delta = points[:, None] - obstacles[None, nearby]
+            distances = np.linalg.norm(delta[:, :, :2], axis=-1)
+            distances[:, nearby_3d] = np.linalg.norm(delta[:, nearby_3d], axis=-1)
+            if np.any(distances < required_clearance[nearby]):
+                return np.inf
+            ds = np.linalg.norm(np.diff(points, axis=0), axis=1)
+            curvature = self.compute_curvature(spline, ts)
+            # Use one nominal speed model to compare all branches consistently.
+            speed_squared = np.minimum(3.0**2, 6.5 / np.maximum(curvature, 1e-6))
+            if refine_clear_corridor:
+                # Equal entry and exit speed budgets for the compared sections.
+                speed_squared[[0, -1]] = np.minimum(speed_squared[[0, -1]], 2.2**2)
+                self._apply_acceleration_limits(speed_squared, ds, 3.5, 4.2)
+            speeds = np.sqrt(speed_squared)
+            return float(np.sum(2 * ds / np.maximum(speeds[:-1] + speeds[1:], 0.1)))
+
+        best = preferred
+        best_time = estimate(preferred)
+        if refine_clear_corridor and not np.isfinite(best_time):
+            # Leave blocked approaches to the obstacle planner. The local
+            # gate optimizer only compares shapes in the same clear corridor.
+            return preferred
+        time_limit = best_time - min_savings
+        for candidate in candidates:
+            if np.allclose(candidate, preferred):
+                continue
+            candidate_time = estimate(candidate)
+            if candidate_time < min(best_time, time_limit):
+                best, best_time = candidate, candidate_time
+        return best
+
+    def _shape_gate_chain(
+        self,
+        waypoints: NDArray,
+        centers: NDArray,
+        normals: NDArray,
+        confirmed: NDArray,
+        obstacles: NDArray,
+        clearances: Optional[NDArray],
+        use_3d: Optional[NDArray],
+        position_bounds: Optional[NDArray],
+    ) -> NDArray:
+        """Compare adjacent gate tangents together while preserving the crossing points."""
+        if len(centers) < 2 or self.config.num_intermediate_points != 3:
+            return waypoints
+
+        # Match consecutive occurrences, including a gate visited twice.
+        centers_indices = []
+        search_start = 1
+        for center in centers:
+            matches = np.flatnonzero(
+                np.linalg.norm(waypoints[search_start:] - center, axis=1) < 1e-6
+            )
+            if not len(matches):
+                return waypoints
+            index = search_start + int(matches[0])
+            centers_indices.append(index)
+            search_start = index + 2
+
+        result = waypoints.copy()
+        for i, (left, right) in enumerate(zip(centers_indices[:-1], centers_indices[1:])):
+            if not (confirmed[i] or confirmed[i + 1]):
+                continue
+            first, last = left - 1, right + 2
+            reference = result[first:last].copy()
+            alternatives = []
+            for tilt, reach in ((0.25, 1.0), (0.35, 0.82), (0.18, 0.9), (0.45, 0.76)):
+                candidate = reference.copy()
+                for index, gate in ((left, i), (right, i + 1)):
+                    if not confirmed[gate]:
+                        continue
+                    center, normal = centers[gate], normals[gate]
+                    # Follow adjacent detours as well as the next gate center.
+                    before = center - result[index - 2]
+                    after = result[min(index + 2, len(result) - 1)] - center
+                    bisector = (
+                        before / max(float(np.linalg.norm(before)), 1e-6)
+                        + after / max(float(np.linalg.norm(after)), 1e-6)
+                    )
+                    transverse = bisector - np.dot(bisector, normal) * normal
+                    transverse /= max(float(np.linalg.norm(transverse)), 1.0)
+                    direction = normal + tilt * transverse
+                    anchors = result[index - 1:index + 2] - center
+                    offsets = anchors @ normal
+                    offsets[-1] *= reach
+                    candidate[index - 1 - first:index + 2 - first] = (
+                        center + offsets[:, None] * direction
+                    )
+                alternatives.append(candidate)
+            result[first:last] = self._select_detour(
+                list(result[max(0, first - 2):first]), list(result[last:last + 2]),
+                reference, np.asarray(alternatives), obstacles, clearances, use_3d,
+                position_bounds, min_savings=0.06, refine_clear_corridor=True,
+            )
+        return result
     
     # =========================================================================
     # Obstacle Avoidance
     # =========================================================================
+
+    def _smooth_cylinder_bypass(
+        self, points, collision, center, radius, obstacles, clearances, use_3d,
+        protected_positions, bounds, retain_prefix,
+    ):
+        """Find a clear lateral offset with zero slope and curvature at the joins."""
+        hits = np.flatnonzero(collision)
+        if not len(hits) or len(hits) != hits[-1] - hits[0] + 1:
+            return None
+        arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+        best = None
+        best_delay = np.inf
+        for lead in (0.6, 0.85, 1.1):
+            first = int(np.searchsorted(arc, arc[hits[0]] - lead))
+            last = int(np.searchsorted(arc, arc[hits[-1]] + lead))
+            if first < 1 or last >= len(points) - 1 or last < first + 5:
+                continue
+            if arc[first] < retain_prefix:
+                continue
+            section = points[first:last + 1]
+            if protected_positions is not None and np.any(
+                np.linalg.norm(section[:, None] - protected_positions, axis=-1) < 0.9
+            ):
+                continue
+            chord = section[-1, :2] - section[0, :2]
+            length = np.linalg.norm(chord)
+            span = arc[last] - arc[first]
+            if length < 0.8 * span or span < 1e-6:
+                continue
+            forward = chord / length
+            lateral = np.array([-forward[1], forward[0]])
+            offset = section[:, :2] - center[:2]
+            axial = offset @ forward
+            side = offset @ lateral
+            affected = np.abs(axial) < radius
+            if not np.any(affected):
+                continue
+            u = (arc[first:last + 1] - arc[first]) / span
+            weight = (4 * u * (1 - u))**3
+            if np.any(weight[affected] < 0.15):
+                continue
+            needed = np.sqrt(radius**2 - axial[affected]**2)
+            for sign in (-1, 1):
+                amplitude = max(0.0, np.max((needed - sign * side[affected]) / weight[affected]))
+                if amplitude > 1.75 * radius:
+                    continue
+                candidate = section.copy()
+                candidate[:, :2] += (sign * amplitude * weight)[:, None] * lateral
+                if protected_positions is not None and np.any(
+                    np.linalg.norm(candidate[:, None] - protected_positions, axis=-1) < 0.9
+                ):
+                    continue
+                if bounds is not None and np.any(
+                    (candidate < bounds[:, 0]) | (candidate > bounds[:, 1])
+                ):
+                    continue
+                overlaps = np.all(
+                    (obstacles[:, :2] - clearances[:, None] <= candidate[:, :2].max(axis=0))
+                    & (obstacles[:, :2] + clearances[:, None] >= candidate[:, :2].min(axis=0)),
+                    axis=1,
+                )
+                delta = candidate[:, None] - obstacles[overlaps]
+                nearby_3d = use_3d[overlaps]
+                distances = np.linalg.norm(delta[:, :, :2], axis=-1)
+                distances[:, nearby_3d] = np.linalg.norm(delta[:, nearby_3d], axis=-1)
+                if np.any(distances < clearances[overlaps] - 1e-8):
+                    continue
+                curve = self.create_spline(1.0, candidate)
+                samples = np.linspace(curve.x[0], curve.x[-1], 61)
+                curvature = self.compute_curvature(curve, samples)
+                if np.max(curvature) > 1.1 / radius:
+                    continue
+                sampled_points = curve(samples)
+                steps = np.linalg.norm(np.diff(sampled_points, axis=0), axis=1)
+                speed_squared = np.minimum(3.5**2, 7.8 / np.maximum(curvature, 1e-6))
+                self._apply_acceleration_limits(speed_squared, steps, 3.5, 4.2)
+                speeds = np.sqrt(speed_squared)
+                elapsed = float(np.sum(2 * steps / (speeds[:-1] + speeds[1:])))
+                delay = elapsed - span / 3.5
+                if delay < best_delay:
+                    best, best_delay = (first, last, candidate), delay
+        return best
     
     def avoid_obstacles(
         self,
@@ -344,6 +626,10 @@ class PathPlanner:
         sampling_freq: float = 100.0,
         obstacle_safety_distances: Optional[NDArray[np.floating]] = None,
         obstacle_3d_mask: Optional[NDArray[np.bool_]] = None,
+        protected_positions: Optional[NDArray[np.floating]] = None,
+        position_bounds: Optional[NDArray[np.floating]] = None,
+        smooth_detours: Optional[bool] = None,
+        retain_prefix: float = 0.0,
     ) -> Tuple[NDArray[np.floating], NDArray[np.floating]]:
         """
         Modify trajectory to avoid collisions with obstacles.
@@ -359,6 +645,10 @@ class PathPlanner:
             sampling_freq: Sampling frequency for collision checking.
             obstacle_safety_distances: Optional per-obstacle minimum clearances.
             obstacle_3d_mask: Obstacles checked in 3D instead of the XY plane.
+            protected_positions: Gate centers whose approaches should not be reshaped.
+            position_bounds: Arena position bounds for new bypasses.
+            smooth_detours: Override the configured choice of smooth bypasses.
+            retain_prefix: Distance at the start kept unchanged by optional smoothing.
             
         Returns:
             Tuple of (time_parameters, modified_waypoints).
@@ -390,7 +680,9 @@ class PathPlanner:
             0.0, self.config.obstacle_clearance_margin
         )
         
-        for _ in range(4):
+        use_smooth = self.config.smooth_obstacle_detours if smooth_detours is None else smooth_detours
+        smooth_used = False
+        for attempt in range(4):
             for obstacle_index, obstacle_pos in enumerate(obstacle_positions):
                 detour_distance = detour_distances[obstacle_index]
                 if use_3d[obstacle_index]:
@@ -404,19 +696,26 @@ class PathPlanner:
                 if not np.any(distances < detour_distance):
                     continue
 
+                if use_smooth and attempt == 0 and not use_3d[obstacle_index]:
+                    bypass = self._smooth_cylinder_bypass(
+                        trajectory_points, distances < detour_distance, obstacle_pos,
+                        detour_distance, obstacle_positions, safe_distances, use_3d,
+                        protected_positions, position_bounds, retain_prefix,
+                    )
+                    if bypass is not None:
+                        first, last, section = bypass
+                        trajectory_points[first:last + 1] = section
+                        smooth_used = True
+                        continue
+
                 collision_free_times = []
                 collision_free_waypoints = []
 
                 is_inside_obstacle = False
                 entry_index = None
 
-                for i, point in enumerate(trajectory_points):
-                    point_delta = obstacle_pos - point
-                    distance = np.linalg.norm(
-                        point_delta if use_3d[obstacle_index] else point_delta[:2]
-                    )
-
-                    if distance < detour_distance:
+                for i, inside in enumerate(distances < detour_distance):
+                    if inside:
                         if not is_inside_obstacle:
                             is_inside_obstacle = True
                             entry_index = i
@@ -511,7 +810,7 @@ class PathPlanner:
                         collision_free_waypoints.append(exit_point)
                     else:
                         collision_free_times.append(time_samples[i])
-                        collision_free_waypoints.append(point)
+                        collision_free_waypoints.append(trajectory_points[i])
 
                 if is_inside_obstacle:
                     collision_free_times.append(time_samples[-1])
@@ -528,12 +827,30 @@ class PathPlanner:
             delta = validation_points[:, None, :] - obstacle_positions[None, :, :]
             clearances = np.linalg.norm(delta[:, :, :2], axis=-1)
             clearances[:, use_3d] = np.linalg.norm(delta[:, use_3d, :], axis=-1)
-            if np.all(clearances >= safe_distances[None, :]):
+            within_bounds = position_bounds is None or np.all(
+                (validation_points >= position_bounds[:, 0])
+                & (validation_points <= position_bounds[:, 1])
+            )
+            if np.all(clearances >= safe_distances[None, :]) and (not smooth_used or within_bounds):
                 return time_samples, trajectory_points
 
             time_samples = np.linspace(0.0, trajectory_duration, n_samples)
             trajectory_points = trajectory(time_samples)
 
+        if smooth_used:
+            return self.avoid_obstacles(
+                waypoints,
+                obstacle_positions,
+                safety_distance=safety_distance,
+                trajectory_duration=trajectory_duration,
+                sampling_freq=sampling_freq,
+                obstacle_safety_distances=obstacle_safety_distances,
+                obstacle_3d_mask=obstacle_3d_mask,
+                protected_positions=protected_positions,
+                position_bounds=position_bounds,
+                smooth_detours=False,
+                retain_prefix=retain_prefix,
+            )
         return time_samples, trajectory_points
     
     # =========================================================================
@@ -562,7 +879,8 @@ class PathPlanner:
         cumulative_arc_length = np.concatenate([[0], np.cumsum(segment_lengths)])
         time_parameters = cumulative_arc_length / (cumulative_arc_length[-1] + 1e-6) * duration
         
-        return CubicSpline(time_parameters, waypoints)
+        keep = np.r_[True, segment_lengths > 1e-8]
+        return CubicSpline(time_parameters[keep], waypoints[keep])
     
     def reparametrize_by_arclength(
         self,
@@ -616,25 +934,17 @@ class PathPlanner:
         Returns:
             Extended trajectory spline.
         """
-        ext_len = extend_length or self.config.extend_length
-        
-        base_knots = trajectory.x
-        base_dt = min(base_knots[1] - base_knots[0], 0.2)
-        p_end = trajectory(base_knots[-1])
-        v_end = trajectory.derivative(1)(base_knots[-1])
-        v_dir = v_end / (np.linalg.norm(v_end) + 1e-6)
-        
-        extra_knots = np.arange(
-            base_knots[-1] + base_dt,
-            base_knots[-1] + ext_len,
-            base_dt,
-        )
-        p_extend = np.array([p_end + v_dir * (s - base_knots[-1]) for s in extra_knots])
-        
-        theta_new = np.concatenate([base_knots, extra_knots])
-        p_new = np.vstack([trajectory(base_knots), p_extend])
-        
-        return CubicSpline(theta_new, p_new, axis=0)
+        ext_len = self.config.extend_length if extend_length is None else extend_length
+        if ext_len <= 0:
+            return trajectory
+
+        end = trajectory.x[-1]
+        coefficients = np.zeros_like(trajectory.c[:, :1])
+        coefficients[-2, 0] = trajectory(end, 1)
+        coefficients[-1, 0] = trajectory(end)
+        extended = deepcopy(trajectory)
+        extended.extend(coefficients, np.array([end + ext_len]))
+        return extended
     
     # =========================================================================
     # Path Analysis Utilities
@@ -663,6 +973,33 @@ class PathPlanner:
         num = np.linalg.norm(cross_term, axis=1)
         den = np.linalg.norm(v, axis=1) ** 3 + eps
         return num / den
+
+    def compute_speed_profile(
+        self,
+        spline: CubicSpline,
+        arc: NDArray[np.floating],
+        limits: NDArray[np.floating],
+        lateral_accel: float,
+        forward_accel: float,
+        braking_accel: float,
+    ) -> NDArray[np.floating]:
+        """Combine local speed limits with acceleration and braking lookahead."""
+        curvature = self.compute_curvature(spline, arc)
+        speed_squared = np.minimum(limits**2, lateral_accel / np.maximum(curvature, 1e-6))
+        self._apply_acceleration_limits(speed_squared, np.diff(arc), forward_accel, braking_accel)
+        return np.sqrt(speed_squared)
+
+    @staticmethod
+    def _apply_acceleration_limits(speed_squared, steps, forward_accel, braking_accel):
+        """Propagate longitudinal acceleration and braking limits across samples."""
+        for i, step in enumerate(steps, start=1):
+            speed_squared[i] = min(
+                speed_squared[i], speed_squared[i - 1] + 2 * forward_accel * step
+            )
+        for i in range(len(steps) - 1, -1, -1):
+            speed_squared[i] = min(
+                speed_squared[i], speed_squared[i + 1] + 2 * braking_accel * steps[i]
+            )
     
     def find_closest_point(
         self,
@@ -712,12 +1049,26 @@ class PathPlanner:
         theta_list = []
         pos_list = []
         
-        for gate_center in gate_positions:
-            theta, pos = self.find_closest_point(trajectory, gate_center, sample_interval)
-            theta_list.append(theta)
-            pos_list.append(pos)
+        arc = np.r_[np.arange(0.0, trajectory.x[-1], sample_interval), trajectory.x[-1]]
+        points = trajectory(arc)
+        # Match each pass near its own local distance minimum. A globally nearest
+        # point is ambiguous when a gate appears more than once in the order.
+        upper = len(arc)
+        for gate_center in reversed(gate_positions):
+            distances = np.linalg.norm(points[:upper] - gate_center, axis=1)
+            index = int(np.argmin(distances))
+            matches = np.flatnonzero(
+                (distances[1:-1] <= distances[:-2])
+                & (distances[1:-1] <= distances[2:])
+                & (distances[1:-1] < 0.12)
+            )
+            if len(matches):
+                index = int(matches[-1] + 1)
+            theta_list.append(arc[index])
+            pos_list.append(points[index])
+            upper = max(index, 1)
         
-        return np.array(theta_list), np.array(pos_list)
+        return np.array(theta_list[::-1]), np.array(pos_list[::-1])
     
     # =========================================================================
     # Complete Path Planning Pipeline
@@ -729,7 +1080,7 @@ class PathPlanner:
         trajectory_duration: float = 30.0,
         sampling_freq: float = 100.0,
         for_mpcc: bool = True,
-        mpcc_extension_length: float = 12.0
+        mpcc_extension_length: float = 0.0
     ) -> TrajectoryResult:
         """
         Complete path planning pipeline.
@@ -753,7 +1104,12 @@ class PathPlanner:
         gate_positions = obs['gates_pos']
         gate_quats = obs['gates_quat']
         obstacle_positions = obs['obstacles_pos']
-        obstacle_safety_distances = None
+        obstacle_safety_distances = np.full(len(obstacle_positions), self.config.safety_distance)
+        obstacle_observed = obs.get("obstacles_visited")
+        if obstacle_observed is not None:
+            obstacle_safety_distances[~np.asarray(obstacle_observed, dtype=bool)] += (
+                self.config.unobserved_obstacle_margin
+            )
         obstacle_3d_mask = None
         gate_frame_positions = obs.get('gate_frame_positions')
         gate_frame_quaternions = obs.get('gate_frame_quaternions')
@@ -770,20 +1126,32 @@ class PathPlanner:
                     gate_frame_positions - 0.28 * gate_frame_z_axes + bar_offset * gate_frame_y_axes,
                 ])
             gate_bar_positions = np.concatenate(gate_bar_positions, axis=0)
+            # The simulated stand continues below the bottom bar. Sample its
+            # axis so a shortcut under an unrelated gate avoids the stand.
+            stand_offsets = np.arange(0.41, 1.37, 0.14)
+            stand_positions = (
+                gate_frame_positions[:, None, :] - stand_offsets[None, :, None]
+                * gate_frame_z_axes[:, None, :]
+            ).reshape(-1, 3)
             obstacle_safety_distances = np.concatenate([
-                np.full(len(obstacle_positions), self.config.safety_distance),
+                obstacle_safety_distances,
                 np.full(len(gate_bar_positions), self.config.gate_bar_clearance),
+                np.full(len(stand_positions), self.config.gate_stand_clearance),
             ])
             obstacle_3d_mask = np.concatenate([
                 np.zeros(len(obstacle_positions), dtype=bool),
                 np.ones(len(gate_bar_positions), dtype=bool),
+                np.ones(len(stand_positions), dtype=bool),
             ])
             obstacle_positions = np.concatenate(
-                [obstacle_positions, gate_bar_positions], axis=0
+                [obstacle_positions, gate_bar_positions, stand_positions], axis=0
             )
         
         # Extract gate coordinate frames
         gate_normals, gate_y_axes, gate_z_axes = GateFrameExtractor.extract_frames(gate_quats)
+        directions = obs.get("gate_sequence_direction")
+        if directions is not None:
+            gate_normals = gate_normals * np.asarray(directions)[:, None]
         
         # Step 1: Generate initial waypoints
         waypoints = self.generate_waypoints(
@@ -798,10 +1166,36 @@ class PathPlanner:
             gate_positions,
             gate_normals,
             gate_y_axes,
-            gate_z_axes
+            gate_z_axes,
+            obstacle_positions=obstacle_positions,
+            obstacle_safety_distances=obstacle_safety_distances,
+            obstacle_3d_mask=obstacle_3d_mask,
+            position_bounds=obs.get("path_position_bounds"),
         )
         
         # Step 3: Avoid obstacles
+        confirmed = obs.get("gate_sequence_observed")
+        if for_mpcc and confirmed is not None:
+            eligible = np.asarray(confirmed, dtype=bool).copy()
+            if len(eligible) and eligible[0] and "vel" in obs:
+                # Keep the existing approach when a newly observed target gate
+                # already requires a substantial lateral position correction.
+                offset = initial_pos - gate_positions[0]
+                velocity = obs["vel"]
+                normal = gate_normals[0]
+                normal_speed = float(np.dot(velocity, normal))
+                if np.linalg.norm(offset) < 0.9 and np.linalg.norm(velocity) > 0.8:
+                    if normal_speed > 0.2:
+                        t_cross = max(0.0, float(-np.dot(offset, normal) / normal_speed))
+                        crossing = offset + velocity * t_cross
+                        lateral = crossing - np.dot(crossing, normal) * normal
+                        eligible[0] = np.linalg.norm(lateral) <= 0.12
+                    else:
+                        eligible[0] = False
+            waypoints = self._shape_gate_chain(
+                waypoints, gate_positions, gate_normals, eligible, obstacle_positions,
+                obstacle_safety_distances, obstacle_3d_mask, obs.get("path_position_bounds"),
+            )
         _, waypoints = self.avoid_obstacles(
             waypoints,
             obstacle_positions,
@@ -809,6 +1203,9 @@ class PathPlanner:
             sampling_freq=sampling_freq,
             obstacle_safety_distances=obstacle_safety_distances,
             obstacle_3d_mask=obstacle_3d_mask,
+            protected_positions=gate_positions,
+            position_bounds=obs.get("path_position_bounds"),
+            retain_prefix=min(0.6, 0.24 * np.linalg.norm(obs.get("vel", np.zeros(3)))),
         )
         
         # Step 4: Create main trajectory spline
@@ -820,13 +1217,31 @@ class PathPlanner:
         total_length = trajectory_duration
         
         if for_mpcc:
-            # Extend and reparametrize by arc length
-            # extended = self.extend_spline(spline, extend_length=mpcc_extension_length)
             arc_spline = self.reparametrize_by_arclength(spline)
             total_length = float(arc_spline.x[-1])
             
             # Get gate parameters on arc-length trajectory
             gate_thetas, _ = self.get_gate_parameters(arc_spline, gate_positions)
+            if mpcc_extension_length > 0:
+                extension = mpcc_extension_length
+                if obs.get("final_gate_observed", False) and len(gate_positions) <= 2:
+                    # Leave room to brake after the finish when that space is clear.
+                    longer = extension + self.config.finish_braking_extension
+                    trial = self.extend_spline(arc_spline, longer)
+                    points = trial(np.linspace(total_length, total_length + longer, 31))
+                    bounds = obs.get("path_position_bounds")
+                    within_bounds = bounds is None or np.all(
+                        (points >= bounds[:, 0]) & (points <= bounds[:, 1])
+                    )
+                    delta = points[:, None, :] - obstacle_positions[None, :, :]
+                    distances = np.linalg.norm(delta[:, :, :2], axis=-1)
+                    if obstacle_3d_mask is not None:
+                        distances[:, obstacle_3d_mask] = np.linalg.norm(
+                            delta[:, obstacle_3d_mask], axis=-1
+                        )
+                    if within_bounds and np.all(distances >= obstacle_safety_distances):
+                        extension = longer
+                arc_spline = self.extend_spline(arc_spline, extension)
         
         return TrajectoryResult(
             spline=spline,
