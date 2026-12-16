@@ -69,13 +69,13 @@ class MPCCConfig:
     q_sync: float = 6.0
     q_slip: float = 3.0
     q_speed_cap: float = 20.0
-    q_tangent_speed_cap: float = 52.0
+    q_tangent_speed_cap: float = 65.0
     q_speed_guard: float = 800.0
-    speed_guard_margin: float = 0.30
+    speed_guard_margin: float = 0.50
     speed_error_gain: float = 35.0         # Brake if the prediction is off the racing line
     max_progress_speed: float = 4.25
-    max_gate_speed: float = 1.9
-    max_observed_gate_speed: float = 2.65
+    max_gate_speed: float = 1.72
+    max_observed_gate_speed: float = 2.58
     max_finish_gate_speed: float = 2.8
     min_clearance_speed: float = 1.65
     lateral_accel: float = 9.8
@@ -88,13 +88,13 @@ class MPCCConfig:
         (-2.0, 1.8),                        # Y bounds
         (-0.1, 2.0),                        # Z bounds
     )
-    vel_bounds: tuple = (-1.0, 4.0)         # Velocity bounds (m/s)
+    vel_bounds: tuple = (-1.0, 4.2)         # Velocity bounds (m/s)
     
     # Path planning
     planned_duration: float = 30.0          # Nominal trajectory duration
     terminal_extension: float = 0.25
     replan_delay_ticks: int = 2
-    stall_replan_time: float = 0.7
+    stall_replan_time: float = 0.36
     
     # Logging settings
     log_interval: int = 100                 # Print debug info every N ticks
@@ -134,7 +134,7 @@ class MPCCController(Controller):
         
         # Configurations
         self.mpcc_cfg = mpcc_config or MPCCConfig()
-        self.path_cfg = path_config or PathConfig()
+        self.path_cfg = path_config or PathConfig(observed_obstacle_clearance_reduction=0.04)
         
         # Controller state
         self._ctrl_freq = config.env.freq
@@ -241,6 +241,7 @@ class MPCCController(Controller):
                 sampling_freq=self._ctrl_freq,
                 for_mpcc=True,
                 mpcc_extension_length=self.mpcc_cfg.terminal_extension,
+                sector_time=self._estimate_sector_time,
             )
             self._using_optimized_path = False
             if self._time_planner is not None and preflight:
@@ -272,6 +273,10 @@ class MPCCController(Controller):
             gate_sequence[self._planned_passes:]
         ].copy()
         self._cached_obstacles = obs["obstacles_pos"].copy()
+        self._cached_obstacle_observed = np.asarray(
+            obs.get("obstacles_visited", np.zeros(len(self._cached_obstacles), dtype=bool)),
+            dtype=bool,
+        ).copy()
         return replaced
 
     def _repair_optimized_path(self, obs, obs_planning, gates_passed, remaining_gates):
@@ -314,7 +319,7 @@ class MPCCController(Controller):
         
         # External cost
         ocp.cost.cost_type = "EXTERNAL"
-        ocp.model.cost_expr_ext_cost = self._build_cost_expression()
+        ocp.model.cost_expr_ext_cost = self._build_cost_expression() + self._build_clearance_cost()
         
         # State constraints
         thrust_min = float(self._dyn_params["thrust_min"]) * 4.0
@@ -455,7 +460,11 @@ class MPCCController(Controller):
         self.qc_dyn = MX.sym("qc_dyn", n_samples)
         self.qc_obs = MX.sym("qc_obs", n_samples)
         self.v_ref_list = MX.sym("v_ref_list", n_samples)
-        params = vertcat(self.pd_list, self.tp_list, self.qc_dyn, self.qc_obs, self.v_ref_list)
+        self.obstacle_geometry = MX.sym("obstacle_geometry", 3 * len(self._cached_obstacles))
+        params = vertcat(
+            self.pd_list, self.tp_list, self.qc_dyn, self.qc_obs, self.v_ref_list,
+            self.obstacle_geometry,
+        )
         
         # Build model
         model = AcadosModel()
@@ -484,6 +493,68 @@ class MPCCController(Controller):
         
         return (1.0 - alpha) * p_low + alpha * p_high
     
+    def _estimate_sector_time(self, points, curvature, gates, observed, obstacles):
+        """Score neighboring gate paths using the controller's speed limits."""
+        cfg = self.mpcc_cfg
+        ds = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        arc = np.r_[0.0, np.cumsum(ds)]
+        limit = np.full(len(arc), cfg.vel_bounds[1] - cfg.speed_guard_margin)
+        distances = np.linalg.norm(points[:, None] - gates[None, :], axis=-1)
+        for index, known in zip(np.argmin(distances, axis=0), observed, strict=True):
+            self._apply_gate_limit(limit, arc, arc[index], known)
+        self._apply_obstacle_limits(limit, points, obstacles)
+        limit[[0, -1]] = np.minimum(limit[[0, -1]], 2.2)
+        speed_squared = np.minimum(limit**2, cfg.lateral_accel / np.maximum(curvature, 1e-6))
+        self.path_planner._apply_acceleration_limits(
+            speed_squared, ds, cfg.forward_accel, cfg.braking_accel
+        )
+        speed = np.sqrt(speed_squared)
+        return float(np.sum(2 * ds / np.maximum(speed[:-1] + speed[1:], 0.1)))
+
+    def _apply_gate_limit(
+        self, limits, arc, center, observed, speed=None, zone=None, faster_exit=False,
+    ):
+        cfg = self.mpcc_cfg
+        if speed is None:
+            speed = cfg.max_observed_gate_speed if observed else cfg.max_gate_speed
+        if zone is None:
+            zone = 0.48 if observed else 0.54
+        if faster_exit:
+            zone = np.where(arc > center, 0.30, zone)
+        weight = np.exp(-((arc - center) / zone) ** 2)
+        np.minimum(
+            limits, cfg.max_progress_speed - (cfg.max_progress_speed - speed) * weight, out=limits,
+        )
+
+    def _apply_obstacle_limits(self, limits, points, obstacles, curvature=None):
+        cfg = self.mpcc_cfg
+        if curvature is not None:
+            gate_distance = np.linalg.norm(
+                points[:, None, :2] - self._cached_gate_centers[None, :, :2], axis=-1,
+            )
+            gate_distance = np.min(gate_distance, axis=1, initial=np.inf)
+            gate_clearance_weight = np.clip((gate_distance - 0.85) / 0.28, 0, 1)
+        for index, obstacle in enumerate(obstacles):
+            distance = np.linalg.norm(points[:, :2] - obstacle[:2], axis=1)
+            fraction = np.clip((distance - self.path_cfg.safety_distance) / 0.25, 0, 1)
+            candidate = cfg.min_clearance_speed + (
+                cfg.max_progress_speed - cfg.min_clearance_speed
+            ) * fraction
+            if curvature is not None and self._allows_bypass_speedup(index):
+                clearance = np.clip((distance - self.path_cfg.safety_distance - 0.04) / 0.13, 0, 1)
+                straightness = np.clip((2.3 - curvature) / 1.3, 0, 1)
+                candidate += 0.55 * clearance * straightness * gate_clearance_weight
+            np.minimum(limits, candidate, out=limits)
+
+    def _allows_bypass_speedup(self, index):
+        """Check that the measured obstacle is separate from other track geometry."""
+        if not self._cached_obstacle_observed[index]:
+            return False
+        center = self._cached_obstacles[index, :2]
+        gates = np.linalg.norm(self._cached_gate_centers[:, :2] - center, axis=1)
+        neighbors = np.linalg.norm(self._cached_obstacles[:, :2] - center, axis=1)
+        return bool(np.all(gates >= 1.15) and np.count_nonzero(neighbors < 0.85) == 1)
+
     def _encode_trajectory_params(self) -> np.ndarray:
         """Encode trajectory for MPCC cost function."""
         theta_samples = np.arange(0.0, self.model_traj_length, self.model_arc_step)
@@ -516,6 +587,7 @@ class MPCCController(Controller):
         arc = np.r_[theta_samples[theta_samples < end], end]
         limits = np.full(len(arc), cfg.max_progress_speed)
         gate_thetas = self._trajectory_result.gate_thetas
+        curvature = self.path_planner.compute_curvature(self.arc_trajectory, arc)
         for index, (gate_theta, observed) in enumerate(
             zip(gate_thetas, self._cached_gate_observed)
         ):
@@ -526,24 +598,20 @@ class MPCCController(Controller):
                 and end - self._trajectory_result.total_length > cfg.terminal_extension + 1e-6
             ):
                 gate_speed = max(gate_speed, cfg.max_finish_gate_speed)
-            approach_zone = 0.48
+            approach_zone = 0.48 if observed else 0.54
             if self._using_optimized_path and not observed and self._planned_passes + index > 0:
                 gate_speed = min(gate_speed, 1.75)
                 approach_zone = 0.55
-            gate_weight = np.exp(-((arc - gate_theta) / approach_zone) ** 2)
-            limits = np.minimum(
-                limits,
-                cfg.max_progress_speed - (cfg.max_progress_speed - gate_speed) * gate_weight,
+            exit_samples = (arc >= gate_theta) & (arc <= gate_theta + 0.34)
+            faster_exit = (
+                observed and index < len(gate_thetas) - 1
+                and np.any(exit_samples) and np.all(curvature[exit_samples] < 1.15)
+            )
+            self._apply_gate_limit(
+                limits, arc, gate_theta, observed, gate_speed, approach_zone, faster_exit,
             )
         points = self.arc_trajectory(arc)
-        for obstacle in self._cached_obstacles:
-            distance = np.linalg.norm(points[:, :2] - obstacle[:2], axis=1)
-            clearance_fraction = np.clip((distance - self.path_cfg.safety_distance) / 0.25, 0, 1)
-            limits = np.minimum(
-                limits,
-                cfg.min_clearance_speed
-                + (cfg.max_progress_speed - cfg.min_clearance_speed) * clearance_fraction,
-            )
+        self._apply_obstacle_limits(limits, points, self._cached_obstacles, curvature)
         limits[-1] = 0.0
         speed_profile = self.path_planner.compute_speed_profile(
             self.arc_trajectory, arc, limits, cfg.lateral_accel, cfg.forward_accel, cfg.braking_accel
@@ -554,7 +622,26 @@ class MPCCController(Controller):
             qc_dyn,
             qc_obs_values,
             np.interp(theta_samples, arc, speed_profile),
+            self._obstacle_geometry_params(),
         ])
+
+    def _obstacle_geometry_params(self):
+        radii = np.where(
+            self._cached_obstacle_observed,
+            self.path_cfg.measured_obstacle_clearance(),
+            self.path_cfg.safety_distance,
+        )
+        return np.column_stack((self._cached_obstacles[:, :2], radii)).reshape(-1)
+
+    def _build_clearance_cost(self):
+        """Penalize predicted vehicle positions that cut into physical obstacle clearance."""
+        position = vertcat(self.px, self.py, self.pz)
+        cost = MX(0)
+        for start in range(0, self.obstacle_geometry.numel(), 3):
+            dxdy = position[:2] - self.obstacle_geometry[start:start + 2]
+            distance = sqrt(dot(dxdy, dxdy) + 1e-8)
+            cost += 3600.0 * fmax(self.obstacle_geometry[start + 2] - distance, 0.0) ** 2
+        return cost
     
     def _build_cost_expression(self):
         """Build MPCC stage cost expression."""
@@ -608,7 +695,12 @@ class MPCCController(Controller):
         )
         
         # Brake before disturbances or tracking lag can reach the hard speed cutoff.
+        # Spend the extra speed budget only where the reference is fast and clear.
+        open_track = fmax(1.0 - qc_theta / 0.12, 0.0)
+        fast_reference = fmax(v_ref - 3.55, 0.0) / 0.60
+        fast_reference = 1.0 - fmax(1.0 - fast_reference, 0.0)
         speed_guard = cfg.vel_bounds[1] - cfg.speed_guard_margin
+        speed_guard += 0.10 * open_track * fast_reference
         physical_speed = sqrt(dot(velocity, velocity) + 1e-12)
         overspeed_cost = cfg.q_speed_guard * fmax(physical_speed - speed_guard, 0.0) ** 2
         return track_cost + smooth_cost + speed_cost + overspeed_cost
@@ -672,7 +764,7 @@ class MPCCController(Controller):
         """Detect sustained loss of both flight speed and path progress."""
         stalled = (
             hasattr(self, "_u_warm")
-            and np.linalg.norm(velocity) < 0.25
+            and np.linalg.norm(velocity) < 0.30
             and self._u_warm[0][4] < 0.15
         )
         self._stalled_ticks = self._stalled_ticks + 1 if stalled else 0

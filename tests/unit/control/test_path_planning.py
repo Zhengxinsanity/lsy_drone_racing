@@ -31,13 +31,19 @@ def test_repeated_gate_has_distinct_progress_coordinates():
 
 
 def test_terminal_extension_preserves_path_and_tangent():
+    class SplineWithBackend(CubicSpline):
+        pass
+
     planner = PathPlanner()
     arc = np.array([0.0, 0.5, 1.0])
-    spline = CubicSpline(arc, np.column_stack([arc, arc**2, np.zeros(len(arc))]))
+    points = np.column_stack([arc, arc**2, np.zeros(len(arc))])
+    spline = SplineWithBackend(arc, points, extrapolate=False)
+    spline.backend_namespace = np
 
     extended = planner.extend_spline(spline, 0.25)
 
     assert spline.x[-1] == 1.0
+    assert extended.extrapolate is False
     assert extended.x[-1] == 1.25
     np.testing.assert_allclose(extended(arc), spline(arc))
     np.testing.assert_allclose(extended(1.25), spline(1.0) + 0.25 * spline(1.0, 1))
@@ -115,6 +121,32 @@ def test_gate_detour_selects_clear_side_when_preferred_side_is_blocked():
     np.testing.assert_array_equal(selected, alternate)
 
 
+def test_sector_time_scoring_can_replace_a_blocked_turn_with_a_clear_one():
+    planner = PathPlanner()
+    blocked = np.array([0.0, 0.0, 1.0])
+    clear = np.array([0.0, 0.85, 1.0])
+    scored = []
+
+    def estimate_time(points, curvature):
+        scored.append(points)
+        return 1.0
+
+    selected = planner._select_detour(
+        [np.array([-1.0, 0.0, 1.0])],
+        [np.array([1.0, 0.0, 1.0])],
+        blocked,
+        np.array([[0.0, 0.15, 1.0], clear]),
+        blocked[None, :],
+        None,
+        None,
+        None,
+        refine_clear_corridor=True,
+        estimate_time=estimate_time,
+    )
+    np.testing.assert_array_equal(selected, clear)
+    assert len(scored) == 1
+
+
 def test_adjacent_gate_shaping_preserves_unconfirmed_gate_and_crossing_centers(monkeypatch):
     planner = PathPlanner()
     centers = np.array([[0.0, 0.0, 1.0], [2.0, 1.0, 1.0]])
@@ -178,6 +210,42 @@ def test_smooth_bypass_reduces_curvature_and_estimated_time_at_the_same_clearanc
     assert smooth[0] >= 0.30
     assert smooth[1] < legacy[1] * 0.5
     assert smooth[2] < legacy[2]
+
+
+def test_isolated_obstacle_bypass_has_lower_peak_curvature_at_same_clearance():
+    planner = PathPlanner()
+    waypoints = np.array([[-2.6, 0.0, 1.0], [2.6, 0.0, 1.0]])
+    obstacle = np.array([[0.0, 0.0, 1.0]])
+    distant_gates = np.array([[-3.0, 0.0, 1.0], [3.0, 0.0, 1.0]])
+    peaks = []
+    clearances = []
+    for protected in (None, distant_gates):
+        _, adjusted = planner.avoid_obstacles(
+            waypoints, obstacle, sampling_freq=65.0, protected_positions=protected,
+        )
+        curve = planner.create_spline(30.0, adjusted)
+        samples = np.linspace(curve.x[0], curve.x[-1], 4001)
+        peaks.append(planner.compute_curvature(curve, samples).max())
+        clearances.append(np.linalg.norm(curve(samples)[:, :2], axis=1).min())
+
+    assert peaks[1] < 0.8 * peaks[0]
+    assert min(clearances) >= planner.config.safety_distance
+    np.testing.assert_allclose(clearances[1], clearances[0], atol=0.002)
+
+
+def test_isolated_bypass_does_not_expand_near_a_previously_passed_frame():
+    planner = PathPlanner()
+    waypoints = np.array([[-2.6, 0.0, 1.0], [2.6, 0.0, 1.0]])
+    obstacle_and_frame = np.array([[0.0, 0.0, 1.0], [0.5, 0.0, 0.0]])
+    use_3d = np.array([False, True])
+    _, reference = planner.avoid_obstacles(
+        waypoints, obstacle_and_frame, obstacle_3d_mask=use_3d,
+    )
+    _, guarded = planner.avoid_obstacles(
+        waypoints, obstacle_and_frame, obstacle_3d_mask=use_3d,
+        protected_positions=np.array([[3.0, 0.0, 1.0]]),
+    )
+    np.testing.assert_allclose(guarded, reference)
 
 
 def test_smooth_bypass_keeps_original_avoidance_near_a_gate():
@@ -264,6 +332,60 @@ def test_detour_compares_required_time_saving_against_original():
     np.testing.assert_array_equal(selected, candidates[1])
 
 
+def test_late_gate_correction_begins_before_the_original_entry(monkeypatch):
+    planner = PathPlanner()
+    original = planner.add_detour_waypoints
+    gate_entries = []
+
+    def record_entry(waypoints, *args, **kwargs):
+        gate_entries.append(waypoints[1].copy())
+        return original(waypoints, *args, **kwargs)
+
+    monkeypatch.setattr(planner, "add_detour_waypoints", record_entry)
+    obs = {
+        "pos": np.array([-0.66, 0.2, 1.0]),
+        "vel": np.array([1.6, 0.0, 0.0]),
+        "gates_pos": np.array([[0.0, 0.0, 1.0]]),
+        "gates_quat": np.array([[0.0, 0.0, 0.0, 1.0]]),
+        "gate_sequence_observed": np.array([True]),
+        "obstacles_pos": np.empty((0, 3)),
+    }
+    planner.plan_trajectory(obs)
+    planner.plan_trajectory({**obs, "gate_sequence_observed": np.array([False])})
+    planner.plan_trajectory({**obs, "vel": np.array([1.6, -0.48, 0.0])})
+
+    assert gate_entries[0][0] > gate_entries[1][0]
+    np.testing.assert_allclose(gate_entries[0][1:], [0.0, 1.0])
+    np.testing.assert_allclose(gate_entries[1], gate_entries[2])
+
+
+def test_replan_retains_aligned_momentum_before_a_distant_gate(monkeypatch):
+    planner = PathPlanner()
+    initial = np.array([-1.0, 0.0, 1.0])
+    obs = {
+        "pos": initial,
+        "vel": np.array([2.0, 0.25, 0.0]),
+        "gates_pos": np.array([[1.0, 0.0, 1.0]]),
+        "gates_quat": np.array([[0.0, 0.0, 0.0, 1.0]]),
+        "gate_sequence_observed": np.array([False]),
+        "obstacles_pos": np.empty((0, 3)),
+    }
+    original = planner.avoid_obstacles
+    paths = []
+
+    def record_path(waypoints, obstacles, **kwargs):
+        paths.append(waypoints)
+        return original(waypoints, obstacles, **kwargs)
+
+    monkeypatch.setattr(planner, "avoid_obstacles", record_path)
+    planner.plan_trajectory(obs)
+    aligned = paths[-1]
+    np.testing.assert_allclose(aligned[1], initial + 0.16 * obs["vel"])
+
+    planner.plan_trajectory({**obs, "vel": np.array([0.0, 2.0, 0.0])})
+    np.testing.assert_allclose(aligned[2:], paths[-1][1:])
+
+
 def test_gate_side_bar_obstacles_leave_the_gate_center_open():
     planner = PathPlanner(PathConfig(gate_bar_clearance=0.14))
     gate_position = np.array([[0.0, 0.0, 1.0]])
@@ -297,8 +419,8 @@ def test_gate_side_bar_obstacles_leave_the_gate_center_open():
     assert minimum_gate_center_distance < 0.01
 
 
-def test_planning_adds_clearance_only_to_unobserved_obstacles(monkeypatch):
-    planner = PathPlanner()
+def test_planning_reduces_clearance_only_for_isolated_observed_obstacles(monkeypatch):
+    planner = PathPlanner(PathConfig(observed_obstacle_clearance_reduction=0.04))
     gate_position = np.array([[0.0, 0.0, 1.0]])
     gate_quaternion = np.array([[0.0, 0.0, 0.0, 1.0]])
     avoid_obstacles = planner.avoid_obstacles
@@ -313,17 +435,23 @@ def test_planning_adds_clearance_only_to_unobserved_obstacles(monkeypatch):
         "pos": np.array([-1.0, 0.0, 1.0]),
         "gates_pos": gate_position,
         "gates_quat": gate_quaternion,
-        "obstacles_pos": np.array([[-0.5, 1.0, 1.0], [-0.5, -1.0, 1.0]]),
-        "obstacles_visited": np.array([True, False]),
+        "obstacles_pos": np.array([
+            [-0.5, 1.65, 1.0], [-0.5, -1.0, 1.0], [0.10, 0.52, 1.0],
+            [-2.0, -1.0, 1.0], [-2.32, -1.0, 1.0],
+        ]),
+        "obstacles_visited": np.array([True, False, True, True, True]),
         "gate_frame_positions": gate_position,
         "gate_frame_quaternions": gate_quaternion,
     }
     planner.plan_trajectory(obs)
 
     obstacle_clearance = planner.config.safety_distance
-    np.testing.assert_allclose(clearances[0][:3], [
-        obstacle_clearance,
+    np.testing.assert_allclose(clearances[0][:6], [
+        obstacle_clearance - planner.config.observed_obstacle_clearance_reduction,
         obstacle_clearance + planner.config.unobserved_obstacle_margin,
+        obstacle_clearance,
+        obstacle_clearance,
+        obstacle_clearance,
         planner.config.gate_bar_clearance,
     ])
 
