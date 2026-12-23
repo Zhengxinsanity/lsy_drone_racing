@@ -7,7 +7,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List, Tuple, Optional
 from dataclasses import dataclass, field
 from pathlib import Path
-from copy import deepcopy
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -942,7 +941,9 @@ class PathPlanner:
         coefficients = np.zeros_like(trajectory.c[:, :1])
         coefficients[-2, 0] = trajectory(end, 1)
         coefficients[-1, 0] = trajectory(end)
-        extended = deepcopy(trajectory)
+        extended = CubicSpline.construct_fast(
+            trajectory.c.copy(), trajectory.x.copy(), trajectory.extrapolate, trajectory.axis
+        )
         extended.extend(coefficients, np.array([end + ext_len]))
         return extended
     
